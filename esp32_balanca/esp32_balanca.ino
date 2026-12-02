@@ -1,17 +1,16 @@
 /*
   GÊMEO DIGITAL DO ALMOXARIFADO — Caixa inteligente (protótipo PROTO-01)
-  ESP32 + HX711 + células de carga aproveitadas da balança de banheiro
+  ESP32 + HX711 + célula de carga tipo barra
 
   Passo a passo da montagem, da gravação e dos testes: MONTAGEM.md
 
   ---------------------------------------------------------------------------
   LIGAÇÕES
-  Fios das células de carga (os que estavam soldados na placa TB-400V20):
+  Fios da célula de carga tipo barra:
     E+ (vermelho) -> E+ do HX711
     E- (preto)    -> E- do HX711
     S+ (verde)    -> A+ do HX711
     S- (branco)   -> A- do HX711
-    (os fios V+ / V- da placa original eram da pilha: não usar)
 
   HX711 -> ESP32
     VCC -> 3V3
@@ -19,8 +18,9 @@
     DT  -> GPIO 16
     SCK -> GPIO 4
 
-  Dica de montagem: mantenha a plataforma/vidro da própria balança e apoie a
-  caixa em cima dela — as células precisam continuar nos 4 cantos.
+  CONTAGEM: por degraus. Cada salto estável de peso vira peças a mais/a menos,
+  e a deriva lenta da célula é descontada sozinha (campo "deriva_g" no JSON).
+  Ligue a placa ~10 min antes de usar e faça a tara (t) com a caixa vazia.
 
   TESTE SEM O CIRCUITO: grave este código só na ESP32 (sem HX711) e conecte
   no painel. Cada toque no botão BOOT da placa aparece no gêmeo digital, e o
@@ -83,9 +83,21 @@ const int PINO_SCK = 4;
 const int PINO_BOTAO = 0;  // botão BOOT da placa (aperta = LOW)
 const int PINO_LED   = 2;  // LED azul da placa (ESP32 DevKit V1)
 
+// Calibração medida em 14/11/2026 com um peso de 108 g (célula de barra).
+// Vale enquanto ninguém enviar c<gramas>; depois disso vale o fator salvo.
+const float FATOR_PADRAO = 246.9148;
+
 // Variação máxima (g) dentro da janela de leituras para considerar o peso estável.
-// Células de balança de banheiro oscilam mais: se nunca ficar "estável", aumente.
-const float LIMIAR_ESTAVEL_G = 8.0;
+// O ruído da célula de barra é ~0,1 g; se nunca ficar "estável", aumente.
+const float LIMIAR_ESTAVEL_G = 2.0;
+// Leituras estáveis seguidas (10 por segundo) antes de aceitar um degrau novo.
+const int LEITURAS_ASSENTAR = 3;
+// Correção máxima de deriva por leitura (g). 0,01 g x 10/s = 6 g/min, o dobro da
+// deriva medida (~2,7 g/min), mas lento demais para "engolir" uma mão apoiada.
+const float DERIVA_MAX_POR_LEITURA = 0.01;
+// Só desconta como deriva diferenças menores que isto (g). Acima, espera virar
+// degrau ou voltar: uma pressão que cresce devagar não some na deriva.
+const float LIMIAR_DERIVA_G = 1.5;
 // ========================================================
 
 HX711 balanca;
@@ -114,9 +126,19 @@ int itemMin = 0, itemCap = 0;
 const int N_MEDIA = 10;  // ~1 s de leituras a 10 amostras/s
 float janela[N_MEDIA];
 int nJanela = 0, iJanela = 0;
-float pesoAtual = 0;
+float pesoBruto = 0;  // média da janela, com a deriva da célula
+float pesoAtual = 0;  // pesoBruto menos a deriva acumulada (é o que vai para o painel)
 bool estavel = false;
 unsigned long ultimoEnvio = 0;
+
+// Contagem por degraus: em vez de round(peso / g_un), cada salto estável de
+// peso vira peças a mais ou a menos. A deriva lenta da célula (medida: ~10 g em
+// 10 min) não forma degrau e é descontada aos poucos em "deriva".
+long qtd = 0;
+float pesoRef = 0;   // pesoBruto do último patamar estável aceito
+float deriva = 0;    // deriva acumulada desde a última tara (g)
+int estaveisSeguidas = 0;
+bool contagemIniciada = false;
 
 // Toques no botão BOOT desde que a placa ligou: o painel mostra cada número novo
 unsigned long toquesBotao = 0, ledPiscaAte = 0;
@@ -125,6 +147,53 @@ bool enviarAgora = false;  // manda a leitura na hora (sem esperar o próximo en
 void zerarJanela() {
   nJanela = 0;
   iJanela = 0;
+  estaveisSeguidas = 0;
+}
+
+// Recomeça a contagem pelo peso absoluto no próximo patamar estável
+// (depois da tara, da calibração ou da troca de item).
+void reiniciarContagem() {
+  contagemIniciada = false;
+  deriva = 0;
+}
+
+void atualizarContagem() {
+  if (!estavel) {
+    estaveisSeguidas = 0;
+    return;
+  }
+  if (estaveisSeguidas < LEITURAS_ASSENTAR) {
+    estaveisSeguidas++;
+    return;
+  }
+  if (pesoUn <= 0) {
+    // sem item configurado não há degrau para comparar: mostra o peso sem correção
+    pesoRef = pesoBruto;
+    deriva = 0;
+    contagemIniciada = false;
+    return;
+  }
+  if (!contagemIniciada) {
+    pesoRef = pesoBruto;
+    qtd = pesoUn > 0 ? lroundf(fmaxf(0, pesoBruto - deriva) / pesoUn) : 0;
+    contagemIniciada = true;
+    return;
+  }
+  float dif = pesoBruto - pesoRef;
+  long pecas = pesoUn > 0 ? lroundf(dif / pesoUn) : 0;
+  if (pecas != 0) {
+    // degrau: peças colocadas (+) ou retiradas (-)
+    qtd = max(0L, qtd + pecas);
+    // o que sobrou além das peças inteiras é deriva acumulada
+    deriva += dif - pecas * pesoUn;
+    pesoRef = pesoBruto;
+    Serial.printf("# Degrau %+.1f g -> %+ld peca(s), total %ld\n", dif, pecas, qtd);
+  } else if (fabsf(dif) < LIMIAR_DERIVA_G) {
+    // diferença pequena: deriva lenta, acompanha aos poucos
+    float passo = fminf(fmaxf(dif, -DERIVA_MAX_POR_LEITURA), DERIVA_MAX_POR_LEITURA);
+    pesoRef += passo;
+    deriva += passo;
+  }
 }
 
 void lerBalanca() {
@@ -139,18 +208,21 @@ void lerBalanca() {
     mn = fminf(mn, janela[i]);
     mx = fmaxf(mx, janela[i]);
   }
-  pesoAtual = soma / nJanela;
+  pesoBruto = soma / nJanela;
   estavel = (nJanela == N_MEDIA) && (mx - mn) <= LIMIAR_ESTAVEL_G;
+  atualizarContagem();
+  pesoAtual = pesoBruto - deriva;
 }
 
 String json() {
-  char buf[320];
+  char buf[384];
   int n = snprintf(buf, sizeof(buf), "{\"id\":\"%s\",\"peso_g\":%.1f,\"estavel\":%s",
                    ID_CAIXA, pesoAtual, estavel ? "true" : "false");
   if (pesoUn > 0) {
-    long qtd = lroundf(fmaxf(0, pesoAtual) / pesoUn);
-    n += snprintf(buf + n, sizeof(buf) - n, ",\"qtd\":%ld,\"item\":\"%s\",\"g_un\":%.1f,\"min\":%d,\"cap\":%d",
-                  qtd, itemSku.c_str(), pesoUn, itemMin, itemCap);
+    // antes do primeiro patamar estável ainda não há contagem por degraus
+    long q = contagemIniciada ? qtd : lroundf(fmaxf(0, pesoAtual) / pesoUn);
+    n += snprintf(buf + n, sizeof(buf) - n, ",\"qtd\":%ld,\"item\":\"%s\",\"g_un\":%.1f,\"min\":%d,\"cap\":%d,\"deriva_g\":%.1f",
+                  q, itemSku.c_str(), pesoUn, itemMin, itemCap, deriva);
   }
   if (!hx711Ok) n += snprintf(buf + n, sizeof(buf) - n, ",\"sensor\":false");  // balança não ligada
   snprintf(buf + n, sizeof(buf) - n, ",\"botao\":%lu,\"ip\":\"%s\",\"uptime_s\":%lu}",
@@ -186,8 +258,9 @@ void lerBotao() {
 void tarar() {
   if (!hx711Ok) return;
   balanca.tare(15);
-  prefs.putLong("offset", balanca.get_offset());
+  prefs.putLong("offset2", balanca.get_offset());
   zerarJanela();
+  reiniciarContagem();
   Serial.println("# Tara feita: caixa vazia = 0 g");
 }
 
@@ -204,6 +277,7 @@ void calibrar(float gramas) {
   balanca.set_scale(fator);
   prefs.putFloat("fator", fator);
   zerarJanela();
+  reiniciarContagem();
   Serial.printf("# Calibrado com %.0f g: fator = %.4f (salvo)\n", gramas, fator);
 }
 
@@ -221,7 +295,10 @@ void configurarItem(String args) {
     if (isalnum(ch) || ch == '-' || ch == '_') sku += ch;  // só o que pode ir no JSON sem escapar
   }
   itemSku = sku;
-  pesoUn = roundf(g * 10) / 10;
+  float novo = roundf(g * 10) / 10;
+  // o painel reenvia o item a cada conexao: so recomeca a contagem se o peso mudou
+  if (novo != pesoUn) reiniciarContagem();
+  pesoUn = novo;
   itemMin = max(0, (int)args.substring(b + 1, c).toInt());
   itemCap = max(1, (int)args.substring(c + 1).toInt());
   prefs.putString("item", itemSku);
@@ -252,7 +329,7 @@ void trocarRede(String args) {
 
 void info() {
   Serial.printf("# Caixa %s | HX711 %s | fator %.4f%s\n", ID_CAIXA,
-                hx711Ok ? "ok" : "NAO ENCONTRADO", fator, fator == 1.0 ? " (sem calibrar)" : "");
+                hx711Ok ? "ok" : "NAO ENCONTRADO", fator, " (calibrada)");
   Serial.printf("# Rede %s | IP %s | internet: %s (codigo \"%s\")\n",
                 modoAP ? AP_SSID : redeSsid.c_str(), ipAtual.c_str(),
                 mqtt.connected() ? "conectada" : "desconectada", CANAL);
@@ -413,7 +490,8 @@ void setup() {
   Serial.printf("# Caixa inteligente %s iniciando\n", ID_CAIXA);
 
   prefs.begin("balanca", false);
-  fator = prefs.getFloat("fator", 1.0);
+  fator = prefs.getFloat("fator", FATOR_PADRAO);
+  if (fator == 1.0) fator = FATOR_PADRAO;  // valor de uma gravacao antiga, sem calibrar
   if (prefs.isKey("g_un")) {
     itemSku = prefs.getString("item", "");
     pesoUn = prefs.getFloat("g_un", 0);
@@ -432,11 +510,9 @@ void setup() {
     Serial.println("# (Sem o circuito montado e normal: a conexao e o botao BOOT funcionam para testar.)");
   } else {
     balanca.set_scale(fator);
-    if (prefs.isKey("offset")) balanca.set_offset(prefs.getLong("offset"));
+    // "offset2": tara salva por esta versao (a "offset" antiga e de outra montagem)
+    if (prefs.isKey("offset2")) balanca.set_offset(prefs.getLong("offset2"));
     else tarar();
-    if (fator == 1.0) {
-      Serial.println("# ATENCAO: balanca ainda nao calibrada. Coloque um peso conhecido e envie c<gramas>, ex.: c500");
-    }
   }
 
   conectarWifi();
