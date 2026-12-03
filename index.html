@@ -521,6 +521,8 @@ function recuperar(chave){ try{ return JSON.parse(localStorage.getItem(chave)); 
    Catálogo de itens (fictício) e status
    ===================================================================== */
 const CATALOGO = [
+  // item da caixa protótipo (PROTO-01): parafusos de demonstração pesados na balança, ~12,3 g cada
+  {sku:'PARAF',    nome:'Parafuso de demonstração',         g:12.3,preco:0.45, cap:20,   cor:'#a7aeb6'},
   {sku:'FIX-0830', nome:'Parafuso sextavado M8×30 zincado', g:16,  preco:0.45, cap:300,  cor:'#a7aeb6'},
   {sku:'FIX-0800', nome:'Porca sextavada M8',               g:5,   preco:0.12, cap:800,  cor:'#b3b9c0'},
   {sku:'FIX-AR08', nome:'Arruela lisa 8 mm',                g:2.5, preco:0.05, cap:1200, cor:'#c4c9cf'},
@@ -640,10 +642,10 @@ const proto = {
   mqtt: null, mqttTimer: null, canal: '',
   semCelula: false, botao: null, toques: 0, ultToque: 0,
   demo: {n: 0, tara: 0, atual: 0, timer: null},
-  cfg: Object.assign({sku:'ROL-6205', g:128, min:5, cap:20, wifi:CANAL_PADRAO}, recuperar('gemeo-almox-proto') || {}),
+  cfg: Object.assign({sku:'PARAF', g:12.3, min:2, cap:20, wifi:CANAL_PADRAO}, recuperar('gemeo-almox-proto') || {}),
 };
 function aplicarCfgProto(){
-  const it = PORSKU[proto.cfg.sku] || CATALOGO[6];
+  const it = PORSKU[proto.cfg.sku] || PORSKU.PARAF;
   PROTO.item = it; PROTO.min = proto.cfg.min; PROTO.cap = proto.cfg.cap;
   PROTO.busca = semAcento(`${PROTO.cod} proto-01 prototipo ${it.nome} ${it.sku}`);
   guardar('gemeo-almox-proto', proto.cfg);
@@ -1300,7 +1302,7 @@ function atualizarDetalhe(){
     desenharSpark();
     return;
   }
-  $('#dItem').innerHTML = `<b>${b.item.nome}</b> · ${b.item.sku} · ${fmt(g, g < 10 ? 1 : 0)} g/un.`;
+  $('#dItem').innerHTML = `<b>${b.item.nome}</b> · ${b.item.sku} · ${fmt(g, g < 10 || g % 1 ? 1 : 0)} g/un.`;
   $('#dStatus').innerHTML = `<span class="pill">${icone(st)}${STATUS[st].rot}</span>`;
   $('#dQtd').textContent = `${fmt(b.qtd)} un.`;
   $('#dPeso').textContent = b.real && proto.pesoG != null ? pesoTxt(Math.max(0, proto.pesoG)) : pesoTxt(b.qtd * g);
@@ -2002,7 +2004,7 @@ function atualizarCardProto(){
   $('#pMin').style.left = `calc(${Math.min(100, b.min / b.cap * 100)}% - 1px)`;
   $('#pOcup').textContent = temLeitura ? `Ocupação ${fmt(f*100)}% de ${fmt(b.cap)} un.` : 'Ocupação —';
   $('#pMinTxt').textContent = `mín. ${fmt(b.min)} un.`;
-  $('#pItem').innerHTML = `<b>${b.item.nome}</b> · ${fmt(g, g < 10 ? 1 : 0)} g por unidade`;
+  $('#pItem').innerHTML = `<b>${b.item.nome}</b> · ${fmt(g, g < 10 || g % 1 ? 1 : 0)} g por unidade`;
   estadoConexao();
 }
 
@@ -2013,7 +2015,7 @@ function lerCfgDaCaixa(d){
   const c = proto.cfg, novo = {sku: PORSKU[d.item] ? d.item : c.sku, g: d.g_un, min: d.min ?? c.min, cap: d.cap || c.cap};
   if (novo.sku === c.sku && novo.g === c.g && novo.min === c.min && novo.cap === c.cap) return;
   Object.assign(c, novo); preencherCfg(); mudouCfg(false);
-  logDisp(`Item salvo na caixa: ${PROTO.item.nome}, ${fmt(c.g, c.g < 10 ? 1 : 0)} g por peça.`);
+  logDisp(`Item salvo na caixa: ${PROTO.item.nome}, ${fmt(c.g, c.g < 10 || c.g % 1 ? 1 : 0)} g por peça.`);
 }
 function enviarCfg(){
   const c = proto.cfg;
@@ -2052,7 +2054,11 @@ function receberLeitura(d){
   if (d.ip && d.ip !== proto.ip){ proto.ip = d.ip; logDisp(`IP da caixa na rede: ${d.ip}`); }
   protoLedEsp.material.color.copy(COR_LED_ESP.on); protoLedEsp.userData.pisca = performance.now();
   if (typeof d.botao === 'number') verBotao(d.botao);
-  const q = Math.max(0, Math.round(Math.max(0, proto.pesoG) / proto.cfg.g));
+  // a caixa já manda a contagem por degraus (desconta a deriva da célula); o cálculo pelo peso
+  // fica só para firmware antigo ou enquanto a caixa ainda não recebeu o peso por peça daqui
+  const q = typeof d.qtd === 'number' && Math.abs((d.g_un || 0) - proto.cfg.g) < 0.05
+    ? Math.max(0, d.qtd)
+    : Math.max(0, Math.round(Math.max(0, proto.pesoG) / proto.cfg.g));
   const agora = Date.now();
   if (proto.semCelula) resincronizar();  // sem balança não há quantidade para contar
   else if (q !== proto.candQtd){ proto.candQtd = q; proto.candDesde = agora; }
@@ -2279,7 +2285,7 @@ $('#btTara').addEventListener('click', async () => {
 });
 
 /* Configuração do item da caixa protótipo */
-$('#selItem').innerHTML = CATALOGO.map(c => `<option value="${c.sku}">${c.nome} (${fmt(c.g, c.g < 10 ? 1 : 0)} g)</option>`).join('');
+$('#selItem').innerHTML = CATALOGO.map(c => `<option value="${c.sku}">${c.nome} (${fmt(c.g, c.g < 10 || c.g % 1 ? 1 : 0)} g)</option>`).join('');
 function preencherCfg(){ $('#selItem').value = proto.cfg.sku; $('#inG').value = proto.cfg.g; $('#inMin').value = proto.cfg.min; $('#inCap').value = proto.cfg.cap; }
 preencherCfg();
 $('#inIp').value = proto.cfg.wifi || CANAL_PADRAO;
