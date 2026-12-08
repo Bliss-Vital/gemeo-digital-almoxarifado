@@ -16,7 +16,7 @@
     VCC -> 3V3
     GND -> GND
     DT  -> GPIO 16
-    SCK -> GPIO 4
+    SCK -> GPIO 25 (D25)
 
   CONTAGEM: por degraus. Cada salto estável de peso vira peças a mais/a menos,
   e a deriva lenta da célula é descontada sozinha (campo "deriva_g" no JSON).
@@ -79,7 +79,7 @@ const char* AP_SENHA = "12345678";
 const char* ID_CAIXA = "PROTO-01";
 
 const int PINO_DT  = 16;
-const int PINO_SCK = 4;
+const int PINO_SCK = 25;  // era 4 (D4); trocado em 08/12/2026 por curto com o RX2 vizinho
 const int PINO_BOTAO = 0;  // botão BOOT da placa (aperta = LOW)
 const int PINO_LED   = 2;  // LED azul da placa (ESP32 DevKit V1)
 
@@ -506,7 +506,7 @@ void setup() {
   pinMode(PINO_DT, INPUT_PULLUP);  // sem HX711 ligado, o pino fica em 1 e não parece "pronto"
   hx711Ok = balanca.wait_ready_timeout(2000);
   if (!hx711Ok) {
-    Serial.println("# HX711 nao respondeu: a balanca fica desligada. Confira VCC, GND, DT (GPIO16) e SCK (GPIO4).");
+    Serial.println("# HX711 nao respondeu: a balanca fica desligada. Confira VCC, GND, DT (GPIO16) e SCK (GPIO25).");
     Serial.println("# (Sem o circuito montado e normal: a conexao e o botao BOOT funcionam para testar.)");
   } else {
     balanca.set_scale(fator);
